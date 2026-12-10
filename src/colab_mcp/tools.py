@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from fastmcp import FastMCP
@@ -30,6 +32,88 @@ async def _run_blocking(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
         return await asyncio.to_thread(fn, *args, **kwargs)
     except _HANDLED_ERRORS as exc:
         raise ToolError(str(exc)) from exc
+
+
+_UNESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "\\": "\\",
+    '"': '"',
+}
+
+
+def _unescape_double_quoted(val: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(val):
+        ch = val[i]
+        if ch == "\\" and i + 1 < len(val) and val[i + 1] in _UNESCAPES:
+            out.append(_UNESCAPES[val[i + 1]])
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    """Parse a local .env file into a dict without logging or exposing values."""
+    if not path.exists():
+        raise FileNotFoundError(f"Env file not found: {path}")
+    if path.is_dir():
+        raise IsADirectoryError(f"Env path is a directory: {path}")
+
+    parsed: dict[str, str] = {}
+    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[6:].lstrip()
+
+        key, sep, val = line.partition("=")
+        if not sep:
+            raise ValueError(f"Invalid line {lineno} in env file {path}")
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Empty key on line {lineno} in env file {path}")
+
+        val = val.strip()
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = _unescape_double_quoted(val[1:-1])
+        elif len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+            val = val[1:-1]
+        else:
+            val = re.split(r"\s+#", val, maxsplit=1)[0].rstrip()
+
+        parsed[key] = val
+
+    return parsed
+
+
+def _resolve_env(
+    env: dict[str, str] | None,
+    env_file: str | None,
+    env_keys: list[str] | None,
+) -> dict[str, str] | None:
+    """Resolve execution env from an optional local .env file, key filter, and inline dict."""
+    if env_file is None:
+        if env_keys is not None:
+            raise ValueError("env_keys requires env_file to be specified")
+        return env
+
+    parsed = _parse_env_file(Path(env_file))
+    if env_keys is not None:
+        missing = [k for k in env_keys if k not in parsed]
+        if missing:
+            raise ValueError(f"Keys not found in env file {env_file}: {', '.join(missing)}")
+        file_env = {k: parsed[k] for k in env_keys}
+    else:
+        file_env = parsed
+
+    merged = {**file_env, **(env or {})}
+    return merged or None
 
 
 async def _execute_with_tracking(
@@ -229,15 +313,18 @@ def register_tools(mcp: FastMCP, manager: SessionManager) -> FastMCP:
         name: str | None = None,
         cwd: str = "/content",
         env: dict[str, str] | None = None,
+        env_file: str | None = None,
+        env_keys: list[str] | None = None,
     ) -> dict[str, Any]:
         """Start a detached background shell command on the remote Colab VM."""
         def _do() -> dict[str, Any]:
+            resolved_env = _resolve_env(env, env_file, env_keys)
             return jobs.start_background_job(
                 manager.get_runtime(session),
                 command,
                 name=name,
                 cwd=cwd,
-                env=env,
+                env=resolved_env,
             )
 
         return await _run_blocking(_do)
@@ -271,9 +358,16 @@ def register_tools(mcp: FastMCP, manager: SessionManager) -> FastMCP:
         timeout: float = 300.0,
         allow_stdin: bool = False,
         env: dict[str, str] | None = None,
+        env_file: str | None = None,
+        env_keys: list[str] | None = None,
         raw_outputs: bool = False,
     ) -> dict[str, Any]:
-        """Execute Python code on the session's remote Jupyter kernel."""
+        """Execute Python code on the session's remote Jupyter kernel.
+
+        Optional ``env_file`` loads variables from a local ``.env`` file on the
+        MCP host without exposing secret values to the caller; ``env_keys``
+        filters which keys are loaded from ``env_file``.
+        """
         return await _execute_with_tracking(
             manager,
             session,
@@ -282,7 +376,7 @@ def register_tools(mcp: FastMCP, manager: SessionManager) -> FastMCP:
                 code,
                 timeout=timeout,
                 allow_stdin=allow_stdin,
-                env=env,
+                env=_resolve_env(env, env_file, env_keys),
                 compact=not raw_outputs,
             ),
         )
@@ -294,9 +388,16 @@ def register_tools(mcp: FastMCP, manager: SessionManager) -> FastMCP:
         timeout: float = 1800.0,
         allow_stdin: bool = False,
         env: dict[str, str] | None = None,
+        env_file: str | None = None,
+        env_keys: list[str] | None = None,
         save_output_notebook: bool = True,
     ) -> dict[str, Any]:
-        """Execute a local .py script or .ipynb notebook on the remote Jupyter kernel."""
+        """Execute a local .py script or .ipynb notebook on the remote Jupyter kernel.
+
+        Optional ``env_file`` loads variables from a local ``.env`` file on the
+        MCP host without exposing secret values to the caller; ``env_keys``
+        filters which keys are loaded from ``env_file``.
+        """
         return await _execute_with_tracking(
             manager,
             session,
@@ -305,7 +406,7 @@ def register_tools(mcp: FastMCP, manager: SessionManager) -> FastMCP:
                 file_path,
                 timeout=timeout,
                 allow_stdin=allow_stdin,
-                env=env,
+                env=_resolve_env(env, env_file, env_keys),
                 save_output_notebook=save_output_notebook,
             ),
         )

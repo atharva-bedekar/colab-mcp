@@ -243,3 +243,124 @@ async def test_all_twenty_one_tools_registered_and_callable(tmp_path, monkeypatc
         mgr.get_runtime.side_effect = UnauthenticatedError("login required")
         with pytest.raises(ToolError, match="login required"):
             await client.call_tool("exec_code", {"session": "trainer", "code": "1+1"})
+
+
+@pytest.mark.asyncio
+async def test_env_file_and_env_keys_across_execution_tools(tmp_path, monkeypatch):
+    import colab_mcp.jobs as jobs_module
+    from colab_mcp.models import ExecutionResult, FileExecutionResult
+    from colab_mcp.tools import register_tools
+
+    mcp = FastMCP(name="ColabMCPEnvTest")
+    mgr = MagicMock()
+    fake_rt = MagicMock()
+    fake_rt.execute_code.return_value = ExecutionResult(status="ok", stdout="", duration_s=0.1)
+    fake_rt.execute_file.return_value = FileExecutionResult(
+        file_path=str(tmp_path / "run.py"), status="ok", cells_executed=1, duration_s=0.1
+    )
+    mgr.get_runtime.return_value = fake_rt
+
+    mock_start_job = MagicMock(return_value={"job_id": "j1", "status": "running"})
+    monkeypatch.setattr(jobs_module, "start_background_job", mock_start_job)
+
+    env_path = tmp_path / "secrets.env"
+    env_path.write_text(
+        "\n".join(
+            [
+                "# comment",
+                "HF_TOKEN=hf_secret_123 # inline comment",
+                'export OPENAI_API_KEY="sk-abc\\n123"',
+                "WANDB_API_KEY='wandb=xyz'",
+                "UNUSED_SECRET=should_not_pass_when_filtered",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    register_tools(mcp, mgr)
+
+    async with Client(mcp) as client:
+        # All keys loaded when env_keys is omitted
+        await client.call_tool(
+            "exec_code",
+            {"session": "s1", "code": "pass", "env_file": str(env_path)},
+        )
+        assert fake_rt.execute_code.call_args.kwargs["env"] == {
+            "HF_TOKEN": "hf_secret_123",
+            "OPENAI_API_KEY": "sk-abc\n123",
+            "WANDB_API_KEY": "wandb=xyz",
+            "UNUSED_SECRET": "should_not_pass_when_filtered",
+        }
+
+        # Filtered by env_keys and merged with explicit env (explicit env wins)
+        await client.call_tool(
+            "exec_code",
+            {
+                "session": "s1",
+                "code": "pass",
+                "env_file": str(env_path),
+                "env_keys": ["HF_TOKEN", "WANDB_API_KEY"],
+                "env": {"HF_TOKEN": "override", "EXTRA": "1"},
+            },
+        )
+        assert fake_rt.execute_code.call_args.kwargs["env"] == {
+            "HF_TOKEN": "override",
+            "WANDB_API_KEY": "wandb=xyz",
+            "EXTRA": "1",
+        }
+
+        # exec_file and start_background_job also support env_file + env_keys
+        await client.call_tool(
+            "exec_file",
+            {
+                "session": "s1",
+                "file_path": str(tmp_path / "run.py"),
+                "env_file": str(env_path),
+                "env_keys": ["WANDB_API_KEY"],
+            },
+        )
+        assert fake_rt.execute_file.call_args.kwargs["env"] == {"WANDB_API_KEY": "wandb=xyz"}
+
+        await client.call_tool(
+            "start_background_job",
+            {
+                "session": "s1",
+                "command": "python train.py",
+                "env_file": str(env_path),
+                "env_keys": ["HF_TOKEN"],
+            },
+        )
+        assert mock_start_job.call_args.kwargs["env"] == {"HF_TOKEN": "hf_secret_123"}
+
+        # Error cases
+        with pytest.raises(ToolError, match="Env file not found"):
+            await client.call_tool(
+                "exec_code",
+                {"session": "s1", "code": "pass", "env_file": str(tmp_path / "missing.env")},
+            )
+
+        with pytest.raises(ToolError, match="MISSING_KEY"):
+            await client.call_tool(
+                "exec_code",
+                {
+                    "session": "s1",
+                    "code": "pass",
+                    "env_file": str(env_path),
+                    "env_keys": ["HF_TOKEN", "MISSING_KEY"],
+                },
+            )
+
+        with pytest.raises(ToolError, match="env_keys requires env_file"):
+            await client.call_tool(
+                "exec_code",
+                {"session": "s1", "code": "pass", "env_keys": ["HF_TOKEN"]},
+            )
+
+        bad_env = tmp_path / "bad.env"
+        bad_env.write_text("SECRET_WITHOUT_EQUALS_SIGN\n", encoding="utf-8")
+        with pytest.raises(ToolError, match="Invalid line 1") as exc_info:
+            await client.call_tool(
+                "exec_code",
+                {"session": "s1", "code": "pass", "env_file": str(bad_env)},
+            )
+        assert "SECRET_WITHOUT_EQUALS_SIGN" not in str(exc_info.value)

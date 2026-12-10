@@ -116,9 +116,9 @@ Add `colab-mcp` to your MCP client configuration (Claude Code, Gemini CLI, Winds
 
 | Tool | Description | Parameters |
 | --- | --- | --- |
-| `exec_code` | Execute Python code on the session's remote Jupyter kernel (compact deduplicated output by default). | `session` (`str`), `code` (`str`), `timeout` (`float`, default `300.0`), `allow_stdin` (`bool`), `env` (`dict[str, str] \| None`), `raw_outputs` (`bool`, default `false`) |
-| `exec_file` | Execute a local `.py` script or `.ipynb` notebook on the remote kernel. | `session` (`str`), `file_path` (`str`), `timeout` (`float`, default `1800.0`), `allow_stdin` (`bool`), `env` (`dict[str, str] \| None`), `save_output_notebook` (`bool`, default `true`) |
-| `start_background_job` | Launch a detached shell command on the Colab VM with log/exit tracking under `/tmp/colab_mcp_jobs/`. | `session` (`str`), `command` (`str`), `name` (`str \| None`), `cwd` (`str`, default `"/content"`), `env` (`dict[str, str] \| None`) |
+| `exec_code` | Execute Python code on the session's remote Jupyter kernel (compact deduplicated output by default). | `session` (`str`), `code` (`str`), `timeout` (`float`, default `300.0`), `allow_stdin` (`bool`), `env` (`dict[str, str] \| None`), `env_file` (`str \| None`), `env_keys` (`list[str] \| None`), `raw_outputs` (`bool`, default `false`) |
+| `exec_file` | Execute a local `.py` script or `.ipynb` notebook on the remote kernel. | `session` (`str`), `file_path` (`str`), `timeout` (`float`, default `1800.0`), `allow_stdin` (`bool`), `env` (`dict[str, str] \| None`), `env_file` (`str \| None`), `env_keys` (`list[str] \| None`), `save_output_notebook` (`bool`, default `true`) |
+| `start_background_job` | Launch a detached shell command on the Colab VM with log/exit tracking under `/tmp/colab_mcp_jobs/`. | `session` (`str`), `command` (`str`), `name` (`str \| None`), `cwd` (`str`, default `"/content"`), `env` (`dict[str, str] \| None`), `env_file` (`str \| None`), `env_keys` (`list[str] \| None`) |
 | `check_background_job` | Check liveness, exit code, and trailing log lines of a background job. | `session` (`str`), `job_id` (`str`), `tail_lines` (`int`, default `50`) |
 | `stop_background_job` | Terminate a detached background job on the Colab VM. | `session` (`str`), `job_id` (`str`) |
 
